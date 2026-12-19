@@ -1,13 +1,24 @@
-from pathlib import Path 
-# for upload folder path
+from pathlib import Path
+import uuid
+
 import chromadb
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from pypdf import PdfReader
 from pydantic import BaseModel
-import uuid
+from pypdf import PdfReader
+
+from backend.llm import generate_answer
+
+
 documents = {}
+
 chroma_client = chromadb.PersistentClient(path="./chroma_db")
 collection = chroma_client.get_or_create_collection(name="legal_documents")
+
+app = FastAPI(title="Legal AI")
+
+UPLOAD_FOLDER = Path("uploads")
+UPLOAD_FOLDER.mkdir(exist_ok=True)
+
 
 def split_into_chunks(text: str, chunk_size: int = 500, overlap: int = 50):
     chunks = []
@@ -20,37 +31,45 @@ def split_into_chunks(text: str, chunk_size: int = 500, overlap: int = 50):
 
     return chunks
 
-app = FastAPI(title="Legal AI")
-
-UPLOAD_FOLDER = Path("uploads")
-UPLOAD_FOLDER.mkdir(exist_ok=True)
-
 
 @app.get("/")
 def home():
     return {"message": "Legal AI API is running"}
 
-# file(...) file is required
+
 @app.post("/documents/upload")
 async def upload_document(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Please upload a PDF file")
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a PDF file",
+        )
 
     file_path = UPLOAD_FOLDER / file.filename
     file_path.write_bytes(await file.read())
 
-    reader = PdfReader(file_path)
-    text = ""
+    try:
+        reader = PdfReader(file_path)
+        text = ""
 
-    for page in reader.pages:
-        text += (page.extract_text() or "") + "\n"
+        for page in reader.pages:
+            text += (page.extract_text() or "") + "\n"
+    except Exception as error:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not read this PDF file",
+        ) from error
 
     chunks = split_into_chunks(text)
     document_id = file.filename
     documents[document_id] = chunks
-    chunk_ids = [str(uuid.uuid4()) for _ in chunks]
+
+
+    collection.delete(where={"document_id": document_id})
 
     if chunks:
+        chunk_ids = [str(uuid.uuid4()) for _ in chunks]
+
         collection.add(
             ids=chunk_ids,
             documents=chunks,
@@ -69,6 +88,7 @@ async def upload_document(file: UploadFile = File(...)):
         "document_id": document_id,
     }
 
+
 class SearchRequest(BaseModel):
     document_id: str
     question: str
@@ -76,18 +96,47 @@ class SearchRequest(BaseModel):
 
 @app.post("/documents/search")
 def search_document(request: SearchRequest):
-    results = collection.query(
-        query_texts=[request.question],
-        n_results=3,
-        where={"document_id": request.document_id},
-    )
+    try:
+        results = collection.query(
+            query_texts=[request.question],
+            n_results=3,
+            where={"document_id": request.document_id},
+        )
+    except Exception as error:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not search this document. Upload it first.",
+        ) from error
+
+    relevant_chunks = results["documents"][0]
+    source_chunks = results["metadatas"][0]
+
+    if not relevant_chunks:
+        raise HTTPException(
+            status_code=404,
+            detail="No relevant text found. Upload the document first.",
+        )
+
+
+    context_parts = []
+    for chunk, metadata in zip(relevant_chunks, source_chunks):
+        chunk_number = metadata["chunk_number"]
+        context_parts.append(f"[Chunk {chunk_number}]\n{chunk}")
+
+    context = "\n\n".join(context_parts)
+    answer = generate_answer(request.question, context)
 
     return {
         "document_id": request.document_id,
         "question": request.question,
-        "relevant_chunks": results["documents"][0],
-        "chunk_numbers": [
-            item["chunk_number"]
-            for item in results["metadatas"][0]
-        ],
+        "answer": answer,
+        "relevant_chunks": relevant_chunks,
+        "source_chunks": [
+         {
+        "chunk_number": metadata["chunk_number"],
+        "document_id": metadata["document_id"],
+        "text": chunk,
+          }
+    for chunk, metadata in zip(relevant_chunks, source_chunks)
+],
     }
