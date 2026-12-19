@@ -2,6 +2,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pypdf import PdfReader
+documents = {}
 
 def split_into_chunks(text: str, chunk_size: int = 500, overlap: int = 50):
     chunks = []
@@ -40,6 +41,8 @@ async def upload_document(file: UploadFile = File(...)):
         text += (page.extract_text() or "") + "\n"
 
     chunks = split_into_chunks(text)
+    document_id = file.filename
+    documents[document_id] = chunks
 
     return {
         "filename": file.filename,
@@ -47,4 +50,5 @@ async def upload_document(file: UploadFile = File(...)):
         "text_preview": text[:1000],
         "chunk_count": len(chunks),
         "first_chunk": chunks[0] if chunks else "",
+        "document_id": document_id,
     }
