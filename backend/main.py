@@ -5,8 +5,10 @@ import chromadb
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from pypdf import PdfReader
+from backend.graph import extract_graph
 
 from backend.llm import generate_answer
+from fastapi.middleware.cors import CORSMiddleware
 
 
 documents = {}
@@ -15,6 +17,12 @@ chroma_client = chromadb.PersistentClient(path="./chroma_db")
 collection = chroma_client.get_or_create_collection(name="legal_documents")
 
 app = FastAPI(title="Legal AI")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 UPLOAD_FOLDER = Path("uploads")
 UPLOAD_FOLDER.mkdir(exist_ok=True)
@@ -30,6 +38,8 @@ def split_into_chunks(text: str, chunk_size: int = 500, overlap: int = 50):
         start += chunk_size - overlap
 
     return chunks
+
+
 
 
 @app.get("/")
@@ -140,3 +150,32 @@ def search_document(request: SearchRequest):
     for chunk, metadata in zip(relevant_chunks, source_chunks)
 ],
     }
+
+
+class GraphRequest(BaseModel):
+    document_id: str
+
+@app.post("/documents/graph")
+def get_document_graph(request: GraphRequest):
+    chunks = documents.get(request.document_id)
+
+    if not chunks:
+        raise HTTPException(
+            status_code=404,
+            detail="Document not found. Upload it again first.",
+        )
+
+    full_text = "\n\n".join(chunks)
+
+    try:
+        graph = extract_graph(full_text)
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Graph extraction failed: {str(error)}",
+        ) from error
+
+    return {
+        "document_id": request.document_id,
+        "graph": graph,
+    }    
