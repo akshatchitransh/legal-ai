@@ -1,8 +1,13 @@
-from pathlib import Path
-
+from pathlib import Path 
+# for upload folder path
+import chromadb
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from pypdf import PdfReader
+from pydantic import BaseModel
+import uuid
 documents = {}
+chroma_client = chromadb.PersistentClient(path="./chroma_db")
+collection = chroma_client.get_or_create_collection(name="legal_documents")
 
 def split_into_chunks(text: str, chunk_size: int = 500, overlap: int = 50):
     chunks = []
@@ -25,7 +30,7 @@ UPLOAD_FOLDER.mkdir(exist_ok=True)
 def home():
     return {"message": "Legal AI API is running"}
 
-
+# file(...) file is required
 @app.post("/documents/upload")
 async def upload_document(file: UploadFile = File(...)):
     if not file.filename.lower().endswith(".pdf"):
@@ -43,6 +48,17 @@ async def upload_document(file: UploadFile = File(...)):
     chunks = split_into_chunks(text)
     document_id = file.filename
     documents[document_id] = chunks
+    chunk_ids = [str(uuid.uuid4()) for _ in chunks]
+
+    if chunks:
+        collection.add(
+            ids=chunk_ids,
+            documents=chunks,
+            metadatas=[
+                {"document_id": document_id, "chunk_number": i}
+                for i in range(len(chunks))
+            ],
+        )
 
     return {
         "filename": file.filename,
@@ -51,4 +67,27 @@ async def upload_document(file: UploadFile = File(...)):
         "chunk_count": len(chunks),
         "first_chunk": chunks[0] if chunks else "",
         "document_id": document_id,
+    }
+
+class SearchRequest(BaseModel):
+    document_id: str
+    question: str
+
+
+@app.post("/documents/search")
+def search_document(request: SearchRequest):
+    results = collection.query(
+        query_texts=[request.question],
+        n_results=3,
+        where={"document_id": request.document_id},
+    )
+
+    return {
+        "document_id": request.document_id,
+        "question": request.question,
+        "relevant_chunks": results["documents"][0],
+        "chunk_numbers": [
+            item["chunk_number"]
+            for item in results["metadatas"][0]
+        ],
     }
